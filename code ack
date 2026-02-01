@@ -1,0 +1,387 @@
+#transmitter code of  ack 
+
+/*
+ * ESP-NOW Reliable Transmitter for ESP32-S3
+ *
+ * Features:
+ * - Fixed-size buffers only (no Arduino String, no heap in callbacks)
+ * - CRC32 checksum for data integrity
+ * - Real ACK system with sequence number and status (OK/CRC_FAIL)
+ * - Retransmission on CRC_FAIL or ACK timeout
+ * - Fixed WiFi channel 6, power saving disabled
+ * - All peers added in setup()
+ */
+
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <esp_now.h>
+#include <string.h>
+#include "esp_rom_crc.h"
+
+// ============== Configuration ==============
+#define WIFI_CHANNEL           6
+#define MAX_PAYLOAD_LEN        188
+#define ACK_TIMEOUT_MS         100
+#define MAX_RETRIES            5
+#define SEND_INTERVAL_MS       500
+
+// RECEIVER MAC - Update this with your receiver's MAC address
+// Format: 10:00:3B:4A:51:90
+static const uint8_t RECEIVER_MAC[6] = {0x10, 0x00, 0x3B, 0x4A, 0x51, 0x90};
+
+// ============== Packet Structures ==============
+
+// Data packet: seq + payload_len + payload + CRC32
+typedef struct __attribute__((packed)) {
+  uint32_t seq;
+  uint8_t  payload_len;
+  uint8_t  payload[MAX_PAYLOAD_LEN];
+  uint32_t crc32;
+} DataPacket;
+
+// ACK packet: seq + status + CRC32
+typedef struct __attribute__((packed)) {
+  uint32_t seq;
+  uint8_t  status;   // 0 = OK, 1 = CRC_FAIL
+  uint32_t crc32;
+} AckPacket;
+
+#define ACK_STATUS_OK      0
+#define ACK_STATUS_CRC_FAIL 1
+
+// ============== State (volatile - modified in callback) ==============
+static volatile bool     g_ackReceived = false;
+static volatile uint8_t  g_ackStatus   = ACK_STATUS_CRC_FAIL;
+static volatile uint32_t g_pendingSeq  = 0;
+
+// ============== CRC Helpers ==============
+
+// Compute CRC32 over buffer (standard init 0xFFFFFFFF)
+static uint32_t computeCrc32(const uint8_t* data, size_t len) {
+  return esp_rom_crc32_le(0xFFFFFFFF, data, len);
+}
+
+// Verify CRC of received ACK packet
+static bool verifyAckCrc(const AckPacket* ack) {
+  uint32_t computed = computeCrc32((const uint8_t*)ack, sizeof(AckPacket) - sizeof(uint32_t));
+  return (computed == ack->crc32);
+}
+
+// ============== ESP-NOW Receive Callback (ACK from receiver) ==============
+// CRITICAL: No String, no malloc, no dynamic allocation - use fixed buffers only
+void onReceive(const esp_now_recv_info* info, const uint8_t* data, int len) {
+  // Ignore if wrong length
+  if (len != (int)sizeof(AckPacket)) {
+    return;
+  }
+
+  AckPacket ack;
+  memcpy(&ack, data, sizeof(AckPacket));
+
+  // Verify ACK integrity
+  if (!verifyAckCrc(&ack)) {
+    return;  // Corrupted ACK, ignore
+  }
+
+  // Match our pending sequence
+  if (ack.seq == g_pendingSeq) {
+    g_ackReceived = true;
+    g_ackStatus   = ack.status;
+  }
+}
+
+// ============== Setup ==============
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+
+  Serial.println("ESP-NOW Reliable Transmitter");
+  Serial.print("Transmitter MAC: ");
+  Serial.println(WiFi.macAddress());
+
+  // WiFi STA mode
+  WiFi.mode(WIFI_STA);
+  delay(100);
+
+  // Use fixed channel (not auto channel 0)
+  esp_err_t chErr = esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (chErr != ESP_OK) {
+    Serial.printf("esp_wifi_set_channel failed: %d\n", chErr);
+  }
+
+  // Disable power saving for reliable ESP-NOW
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  // Init ESP-NOW
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init FAILED");
+    return;
+  }
+
+  // Add receiver as peer ONCE in setup (never in callbacks)
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, RECEIVER_MAC, 6);
+  peerInfo.channel = WIFI_CHANNEL;
+  peerInfo.encrypt = false;
+
+  if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+    Serial.println("Failed to add receiver peer");
+    return;
+  }
+
+  esp_now_register_recv_cb(onReceive);
+  Serial.println("Transmitter READY - sending with ACK/retry");
+}
+
+// ============== Send packet and wait for ACK with retries ==============
+static bool sendWithRetry(const DataPacket* pkt) {
+  for (int retry = 0; retry <= MAX_RETRIES; retry++) {
+    g_ackReceived = false;
+    g_ackStatus   = ACK_STATUS_CRC_FAIL;
+    g_pendingSeq  = pkt->seq;
+
+    esp_err_t err = esp_now_send(RECEIVER_MAC, (const uint8_t*)pkt, sizeof(DataPacket));
+    if (err != ESP_OK) {
+      Serial.printf("esp_now_send failed: %d (retry %d)\n", err, retry);
+      delay(ACK_TIMEOUT_MS);
+      continue;
+    }
+
+    // Wait for ACK with timeout
+    unsigned long start = millis();
+    while (!g_ackReceived && (millis() - start < ACK_TIMEOUT_MS)) {
+      delay(1);
+    }
+
+    if (g_ackReceived && g_ackStatus == ACK_STATUS_OK) {
+      return true;
+    }
+
+    if (g_ackReceived && g_ackStatus == ACK_STATUS_CRC_FAIL) {
+      Serial.printf("Receiver CRC_FAIL for seq %lu (retry %d)\n", (unsigned long)pkt->seq, retry);
+    } else {
+      Serial.printf("ACK timeout for seq %lu (retry %d)\n", (unsigned long)pkt->seq, retry);
+    }
+
+    delay(10);  // Brief delay before retry
+  }
+
+  return false;
+}
+
+// ============== Main Loop ==============
+void loop() {
+  static uint32_t seqNum   = 0;
+  static unsigned long lastSend = 0;
+
+  unsigned long now = millis();
+  if (now - lastSend < SEND_INTERVAL_MS) {
+    delay(10);
+    return;
+  }
+  lastSend = now;
+  seqNum++;
+
+  // Build data packet - fixed buffer, no String
+  DataPacket pkt;
+  pkt.seq = seqNum;
+
+  // Build payload: "Msg N" (max 188 bytes)
+  char payloadBuf[16];
+  int n = snprintf(payloadBuf, sizeof(payloadBuf), "Msg %lu", (unsigned long)seqNum);
+  if (n < 0 || n >= (int)sizeof(payloadBuf)) {
+    n = 0;
+  }
+  pkt.payload_len = (uint8_t)n;
+  memcpy(pkt.payload, payloadBuf, pkt.payload_len);
+
+  // CRC over seq + payload_len + payload (everything except crc32 field)
+  size_t crcLen = sizeof(uint32_t) + 1 + pkt.payload_len;
+  pkt.crc32 = computeCrc32((const uint8_t*)&pkt, crcLen);
+
+  bool ok = sendWithRetry(&pkt);
+  if (ok) {
+    Serial.printf("Sent seq %lu OK\n", (unsigned long)seqNum);
+  } else {
+    Serial.printf("Sent seq %lu FAILED after %d retries\n", (unsigned long)seqNum, MAX_RETRIES + 1);
+  }
+
+  delay(10);
+}
+
+
+
+
+
+#### reciver ack 
+
+
+/*
+ * ESP-NOW Reliable Receiver for ESP32-S3
+ *
+ * Features:
+ * - Fixed-size buffers only (no Arduino String, no heap in callbacks)
+ * - CRC32 verification of incoming data
+ * - Real ACK system with sequence number and status (OK/CRC_FAIL)
+ * - Fixed WiFi channel 6, power saving disabled
+ * - All peers added in setup() (never in callbacks)
+ * - Safe for ESP32-S3: no dynamic memory in callbacks
+ */
+
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <esp_now.h>
+#include <string.h>
+#include "esp_rom_crc.h"
+
+// ============== Configuration ==============
+#define WIFI_CHANNEL   6
+
+// TRANSMITTER MAC - MUST UPDATE with your transmitter's MAC address!
+// Get from Serial Monitor when transmitter boots (e.g. "Transmitter MAC: 10:00:3B:4A:51:91")
+static const uint8_t TRANSMITTER_MAC[6] = {0x10, 0x00, 0x3B, 0x4A, 0x51, 0x91};
+
+// ============== Packet Structures (must match transmitter) ==============
+
+typedef struct __attribute__((packed)) {
+  uint32_t seq;
+  uint8_t  payload_len;
+  uint8_t  payload[188];  // MAX_PAYLOAD_LEN
+  uint32_t crc32;
+} DataPacket;
+
+typedef struct __attribute__((packed)) {
+  uint32_t seq;
+  uint8_t  status;   // 0 = OK, 1 = CRC_FAIL
+  uint32_t crc32;
+} AckPacket;
+
+#define ACK_STATUS_OK      0
+#define ACK_STATUS_CRC_FAIL 1
+
+// ============== CRC Helpers ==============
+
+static uint32_t computeCrc32(const uint8_t* data, size_t len) {
+  return esp_rom_crc32_le(0xFFFFFFFF, data, len);
+}
+
+// Verify CRC of received data packet (seq + payload_len + payload only)
+static bool verifyDataCrc(const DataPacket* pkt) {
+  size_t crcLen = sizeof(uint32_t) + 1 + pkt->payload_len;
+  if (pkt->payload_len > 188) {
+    return false;  // Invalid length
+  }
+  uint32_t computed = computeCrc32((const uint8_t*)pkt, crcLen);
+  return (computed == pkt->crc32);
+}
+
+// ============== ESP-NOW Receive Callback ==============
+// CRITICAL: No String, no malloc, no peer_add - use fixed buffers only
+void onReceive(const esp_now_recv_info* info, const uint8_t* data, int len) {
+  // Ignore if wrong length
+  if (len != (int)sizeof(DataPacket)) {
+    return;
+  }
+
+  DataPacket pkt;
+  memcpy(&pkt, data, sizeof(DataPacket));
+
+  // Validate payload_len
+  if (pkt.payload_len > 188) {
+    // Send ACK with CRC_FAIL - but we need sender's MAC
+    // Sender is in info->src_addr - but we must NOT add peer here!
+    // We added transmitter as peer in setup(), so we can send.
+    AckPacket ack;
+    ack.seq   = pkt.seq;
+    ack.status = ACK_STATUS_CRC_FAIL;
+    ack.crc32  = computeCrc32((const uint8_t*)&ack, sizeof(AckPacket) - sizeof(uint32_t));
+    esp_now_send(info->src_addr, (const uint8_t*)&ack, sizeof(AckPacket));
+    return;
+  }
+
+  bool crcOk = verifyDataCrc(&pkt);
+
+  // Build ACK - fixed buffer
+  AckPacket ack;
+  ack.seq    = pkt.seq;
+  ack.status = crcOk ? ACK_STATUS_OK : ACK_STATUS_CRC_FAIL;
+  ack.crc32  = computeCrc32((const uint8_t*)&ack, sizeof(AckPacket) - sizeof(uint32_t));
+
+  // Send ACK to sender (transmitter was added as peer in setup)
+  esp_now_send(info->src_addr, (const uint8_t*)&ack, sizeof(AckPacket));
+
+  // Log received message - use fixed buffer, no String
+  if (crcOk) {
+    char msgBuf[200];
+    size_t copyLen = (pkt.payload_len < sizeof(msgBuf) - 1) ? pkt.payload_len : sizeof(msgBuf) - 1;
+    memcpy(msgBuf, pkt.payload, copyLen);
+    msgBuf[copyLen] = '\0';
+
+    Serial.print("Received seq ");
+    Serial.print((unsigned long)pkt.seq);
+    Serial.print(": ");
+    Serial.println(msgBuf);
+  } else {
+    Serial.print("CRC FAIL seq ");
+    Serial.println((unsigned long)pkt.seq);
+  }
+}
+
+// Optional: log send status (does not add peers or use heap)
+void onSend(const uint8_t* mac_addr, esp_now_send_status_t status) {
+  (void)mac_addr;
+  Serial.print("Ack send: ");
+  Serial.println(status == ESP_NOW_SEND_SUCCESS ? "OK" : "FAIL");
+}
+
+// ============== Setup ==============
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+
+  Serial.println("ESP-NOW Reliable Receiver");
+  Serial.print("Receiver MAC: ");
+  Serial.println(WiFi.macAddress());
+
+  // WiFi STA mode
+  WiFi.mode(WIFI_STA);
+  delay(100);
+
+  // Use fixed channel (not auto channel 0)
+  esp_err_t chErr = esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (chErr != ESP_OK) {
+    Serial.printf("esp_wifi_set_channel failed: %d\n", chErr);
+  }
+
+  // Disable power saving for reliable ESP-NOW
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  // Init ESP-NOW
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init FAILED");
+    return;
+  }
+
+  // Add transmitter as peer ONCE in setup (never in callbacks)
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, TRANSMITTER_MAC, 6);
+  peerInfo.channel = WIFI_CHANNEL;
+  peerInfo.encrypt = false;
+
+  esp_err_t addErr = esp_now_add_peer(&peerInfo);
+  if (addErr != ESP_OK && addErr != ESP_ERR_ESPNOW_EXIST) {
+    Serial.printf("Failed to add transmitter peer: %d\n", addErr);
+    Serial.println("Update TRANSMITTER_MAC in code!");
+    return;
+  }
+
+  esp_now_register_recv_cb(onReceive);
+  esp_now_register_send_cb(onSend);
+
+  Serial.println("Receiver READY - waiting for data");
+}
+
+void loop() {
+  // Nothing to do - all work in receive callback
+  delay(100);
+}
