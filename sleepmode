@@ -1,0 +1,169 @@
+/*
+ * ESP32-S3 TRANSMITTER
+ * 50s ACTIVE / 10s LIGHT SLEEP
+ * ESP-NOW re-initialized after sleep
+ */
+
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <esp_sleep.h>
+
+#define WIFI_CHANNEL   6
+#define ACTIVE_TIME_MS (50 * 1000UL)
+#define SLEEP_TIME_US  (10 * 1000000ULL)
+
+#define BUTTON_PIN 0   // BOOT button (ACTIVE LOW)
+
+// 🔴 PUT RECEIVER MAC HERE
+uint8_t RECEIVER_MAC[6] = {0x10, 0x00, 0x3B, 0x4A, 0x51, 0x90};
+
+unsigned long activeStartTime;
+
+// ================= SEND CALLBACK =================
+void onSend(const wifi_tx_info_t *info, esp_now_send_status_t status) {
+  (void)info;
+  Serial.println(status == ESP_NOW_SEND_SUCCESS ?
+                 "[TX] Send OK" : "[TX] Send FAIL");
+}
+
+// ================= INIT ESP-NOW =================
+void initEspNow() {
+
+  esp_now_deinit();
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[TX] ESP-NOW INIT FAILED");
+    return;
+  }
+
+  esp_now_register_send_cb(onSend);
+
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, RECEIVER_MAC, 6);
+  peer.channel = WIFI_CHANNEL;
+  peer.encrypt = false;
+
+  esp_now_add_peer(&peer);
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println("\n[TX] ESP32-S3 TRANSMITTER");
+
+  WiFi.mode(WIFI_STA);
+  delay(100);
+
+  Serial.print("[TX] MAC: ");
+  Serial.println(WiFi.macAddress());
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  initEspNow();
+
+  activeStartTime = millis();
+  Serial.println("[TX] State: ACTIVE (50s)");
+}
+
+// ================= LOOP =================
+void loop() {
+
+  // -------- ACTIVE MODE --------
+  if (digitalRead(BUTTON_PIN) == LOW) {
+    const char *msg = "BUTTON PRESSED";
+    esp_now_send(RECEIVER_MAC, (uint8_t *)msg, strlen(msg));
+    Serial.println("[TX] Button pressed");
+    delay(300); // debounce
+  }
+
+  // -------- TIMEOUT → LIGHT SLEEP --------
+  if (millis() - activeStartTime >= ACTIVE_TIME_MS) {
+
+    Serial.println("[TX] ACTIVE finished → LIGHT SLEEP");
+
+    esp_sleep_enable_timer_wakeup(SLEEP_TIME_US);
+    Serial.flush();
+    esp_light_sleep_start();
+
+    // -------- AFTER WAKE --------
+    Serial.println("[TX] Wake from LIGHT SLEEP");
+
+    WiFi.mode(WIFI_STA);
+    delay(100);
+
+    esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    initEspNow();
+
+    activeStartTime = millis();
+    Serial.println("[TX] State: ACTIVE (50s)");
+  }
+
+  delay(10);
+}
+
+
+/*
+ * ESP32-S3 RECEIVER
+ * ALWAYS ON
+ */
+
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+
+#define WIFI_CHANNEL 6
+
+// ================= RECEIVE CALLBACK =================
+void onReceive(const esp_now_recv_info *info,
+               const uint8_t *data, int len) {
+
+  Serial.print("[RX] From: ");
+  for (int i = 0; i < 6; i++) {
+    Serial.printf("%02X", info->src_addr[i]);
+    if (i < 5) Serial.print(":");
+  }
+
+  Serial.print(" | Msg: ");
+  for (int i = 0; i < len; i++) {
+    Serial.print((char)data[i]);
+  }
+  Serial.println();
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println("\n[RX] ESP32-S3 RECEIVER");
+
+  WiFi.mode(WIFI_STA);
+  delay(100);
+
+  Serial.print("[RX] MAC: ");
+  Serial.println(WiFi.macAddress());
+
+  esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[RX] ESP-NOW INIT FAILED");
+    return;
+  }
+
+  esp_now_register_recv_cb(onReceive);
+
+  Serial.println("[RX] Ready (Always ON)");
+}
+
+void loop() {
+  delay(50);
+}
