@@ -1,0 +1,104 @@
+/* receiver side code ///
+
+#include <Arduino.h>
+#include <RadioLib.h>
+
+// -------- SX1262 Pins --------
+#define LORA_CS     10
+#define LORA_DIO1   8
+#define LORA_RST    14
+#define LORA_BUSY   9
+
+// -------- LED --------
+#define LED_PIN 5
+
+SX1262 lora = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY);
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  Serial.println("SX1262 RECEIVER");
+
+  int state = lora.begin(433.0);
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.println("LoRa init failed");
+    while (1);
+  }
+
+  Serial.println("LoRa init success");
+  Serial.println("Waiting for messages...");
+}
+
+void loop() {
+  String msg;
+  int state = lora.receive(msg);
+
+  if (state == RADIOLIB_ERR_NONE) {
+    Serial.println("Received: " + msg);
+
+    if (msg == "ON") {
+      digitalWrite(LED_PIN, HIGH);
+      Serial.println("LED ON");
+    }
+    else if (msg == "OFF") {
+      digitalWrite(LED_PIN, LOW);
+      Serial.println("LED OFF");
+    }
+  }
+}
+
+
+
+/* transmitter side ////
+
+#include <Arduino.h>
+#include <RadioLib.h>
+
+// -------- SX1262 Pins --------
+#define LORA_CS     10
+#define LORA_DIO1   8
+#define LORA_RST    14
+#define LORA_BUSY   9
+
+// -------- Button --------
+#define BUTTON_PIN  4
+
+SX1262 lora = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY);
+
+bool ledState = false;
+bool lastButton = HIGH;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  Serial.println("SX1262 TRANSMITTER");
+
+  int state = lora.begin(433.0);
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.println("LoRa init failed");
+    while (1);
+  }
+
+  Serial.println("LoRa init success");
+}
+
+void loop() {
+  bool button = digitalRead(BUTTON_PIN);
+
+  // detect button press
+  if (lastButton == HIGH && button == LOW) {
+    ledState = !ledState;
+
+    String msg = ledState ? "ON" : "OFF";
+    Serial.println("Sending: " + msg);
+
+    lora.transmit(msg);
+    delay(300);   // debounce
+  }
+
+  lastButton = button;
+}
